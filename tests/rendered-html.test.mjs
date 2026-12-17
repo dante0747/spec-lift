@@ -1,5 +1,23 @@
 import assert from "node:assert/strict";
+import { register } from "node:module";
 import test from "node:test";
+
+// The built Worker imports `cloudflare:workers` (vinext's Workers tracing
+// hook), which only exists in the Workers runtime. Resolve it to an empty
+// stand-in so Node can load the bundle, as vinext does for prerendering.
+const workersStub = `data:text/javascript,${encodeURIComponent(
+  "export const tracing = undefined; export const env = {};",
+)}`;
+register(
+  `data:text/javascript,${encodeURIComponent(`
+    export async function resolve(specifier, context, nextResolve) {
+      if (specifier === "cloudflare:workers") {
+        return { shortCircuit: true, url: ${JSON.stringify(workersStub)} };
+      }
+      return nextResolve(specifier, context);
+    }
+  `)}`,
+);
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
