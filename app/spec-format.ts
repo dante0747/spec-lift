@@ -1,4 +1,14 @@
-import { CORE_SCHEMA, dump, load, Type, YAMLException } from "js-yaml";
+import {
+  CORE_SCHEMA,
+  DEFAULT_SCALAR_STYLE_RULES,
+  defineScalarTag,
+  dump,
+  load,
+  NOT_RESOLVED,
+  SCALAR_STYLE,
+  type ScalarStyleRule,
+  YAMLException,
+} from "js-yaml";
 
 export type SpecFormat = "json" | "yaml";
 
@@ -25,18 +35,19 @@ const INT_PATTERN =
 const FLOAT_PATTERN =
   /^(?:[-+]?(?:(?:0|[1-9][0-9_]*)?\.[0-9_]*(?:[eE][-+]?[0-9]+)?|(?:0|[1-9][0-9_]*)[eE][-+]?[0-9]+)|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
 
-const yamlBool = new Type("tag:yaml.org,2002:bool", {
-  kind: "scalar",
-  resolve: (data: string | null) => data !== null && BOOL_PATTERN.test(data),
-  construct: (data: string) => /^(?:yes|true|on)$/i.test(data),
-  predicate: (value: unknown) => typeof value === "boolean",
+const yamlBool = defineScalarTag("tag:yaml.org,2002:bool", {
+  implicit: true,
+  resolve: (data: string) =>
+    BOOL_PATTERN.test(data) ? /^(?:yes|true|on)$/i.test(data) : NOT_RESOLVED,
+  checkPattern: (data: string) => BOOL_PATTERN.test(data),
+  identify: (value: unknown) => typeof value === "boolean",
   represent: (value: unknown) => (value ? "true" : "false"),
 });
 
-const yamlInt = new Type("tag:yaml.org,2002:int", {
-  kind: "scalar",
-  resolve: (data: string | null) => data !== null && INT_PATTERN.test(data),
-  construct: (data: string) => {
+const yamlInt = defineScalarTag("tag:yaml.org,2002:int", {
+  implicit: true,
+  resolve: (data: string) => {
+    if (!INT_PATTERN.test(data)) return NOT_RESOLVED;
     let text = data.replace(/_/g, "");
     const sign = text[0] === "-" ? -1 : 1;
     if (text[0] === "-" || text[0] === "+") text = text.slice(1);
@@ -47,24 +58,27 @@ const yamlInt = new Type("tag:yaml.org,2002:int", {
     }
     return sign * Number(text);
   },
-  predicate: (value: unknown) =>
+  checkPattern: (data: string) => INT_PATTERN.test(data),
+  identify: (value: unknown) =>
     typeof value === "number" &&
     Number.isInteger(value) &&
     !Object.is(value, -0),
   represent: (value: unknown) => String(value),
 });
 
-const yamlFloat = new Type("tag:yaml.org,2002:float", {
-  kind: "scalar",
-  resolve: (data: string | null) =>
-    data !== null && data !== "." && FLOAT_PATTERN.test(data),
-  construct: (data: string) => {
+const isYamlFloat = (data: string) => data !== "." && FLOAT_PATTERN.test(data);
+
+const yamlFloat = defineScalarTag("tag:yaml.org,2002:float", {
+  implicit: true,
+  resolve: (data: string) => {
+    if (!isYamlFloat(data)) return NOT_RESOLVED;
     const text = data.replace(/_/g, "").toLowerCase();
     if (text.endsWith(".inf")) return text[0] === "-" ? -Infinity : Infinity;
     if (text === ".nan") return NaN;
     return Number(text);
   },
-  predicate: (value: unknown) =>
+  checkPattern: isYamlFloat,
+  identify: (value: unknown) =>
     typeof value === "number" &&
     (!Number.isInteger(value) || Object.is(value, -0)),
   represent: (value: unknown) => {
@@ -77,9 +91,32 @@ const yamlFloat = new Type("tag:yaml.org,2002:float", {
 });
 
 // Same-tag implicit types replace the core ones in place.
-export const YAML_SCHEMA = CORE_SCHEMA.extend({
-  implicit: [yamlBool, yamlInt, yamlFloat],
-});
+export const YAML_SCHEMA = CORE_SCHEMA.withTags(yamlBool, yamlInt, yamlFloat);
+
+/*
+ * Plain strings that YAML 1.1 readers (SnakeYAML in Swagger's tooling) would
+ * not read back as strings: y/n booleans and base-60 numbers such as 1:30.
+ * Strings that start with an indicator-like "-", "?", ":" or "=" (YAML 1.1's
+ * value key) are quoted too. js-yaml 4 quoted all of these; js-yaml 5 does
+ * not, so this rule keeps the generated YAML unchanged and portable.
+ */
+const YAML11_AMBIGUOUS_PLAIN =
+  /^(?:[yYnN]|[-+]?[0-9][0-9_]*(?::[0-9_]+)+(?:\.[0-9_]*)?|[-?:=].*)$/;
+
+const quoteYaml11Ambiguous: ScalarStyleRule = (layout) => {
+  if (
+    layout.style === SCALAR_STYLE.PLAIN &&
+    layout.node.tag === "tag:yaml.org,2002:str" &&
+    YAML11_AMBIGUOUS_PLAIN.test(layout.node.value)
+  ) {
+    layout.style = SCALAR_STYLE.DOUBLE_QUOTED;
+  }
+};
+
+const SCALAR_STYLE_RULES: readonly ScalarStyleRule[] = [
+  quoteYaml11Ambiguous,
+  ...Object.values(DEFAULT_SCALAR_STYLE_RULES),
+];
 
 /** Java's Double.toString, used where Swagger turns a YAML float into text. */
 function javaDoubleText(value: number) {
@@ -222,7 +259,8 @@ export function serializeSpec(value: unknown, format: SpecFormat): string {
     schema: YAML_SCHEMA,
     lineWidth: -1,
     noRefs: true,
-    noArrayIndent: true,
-    quotingType: '"',
+    seqNoIndent: true,
+    quoteStyle: "double",
+    scalarStyleRules: SCALAR_STYLE_RULES,
   });
 }
